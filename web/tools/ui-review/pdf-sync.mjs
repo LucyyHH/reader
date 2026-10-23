@@ -1,4 +1,4 @@
-/** Run only against the isolated four-book Reader fixture used by Legado tests. */
+/** Run only against the isolated four-book fixture; PDF pages have heights [2000, 792, 792]. */
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -56,7 +56,23 @@ const waitFor = async (condition, message, timeout = 20_000) => {
   }
   throw new Error(message);
 };
-const report = { fixture: base, bookId: book.id, checks: [] };
+const pageGeometry = number => canvas(number).evaluate(element => {
+  const bounds = document.querySelector('book-content').getBoundingClientRect();
+  const sheet = element.getBoundingClientRect();
+  const bitmapRatio = element.width / element.height;
+  return { width: sheet.width, height: sheet.height,
+    ratioError: Math.abs(sheet.width / sheet.height / bitmapRatio - 1),
+    fits: sheet.left >= bounds.left - 1 && sheet.right <= bounds.right + 1 &&
+      sheet.top >= bounds.top - 1 && sheet.bottom <= bounds.bottom + 1 };
+});
+const checkPageGeometry = async (number, label, minimumWidth = 0) => {
+  await waitFor(async () => {
+    const geometry = await pageGeometry(number);
+    return geometry.fits && geometry.ratioError < 0.01 && geometry.width > minimumWidth;
+  }, `${label}: PDF canvas must fit, preserve its aspect ratio and use the available width`);
+  return pageGeometry(number);
+};
+const report = { fixture: base, bookId: book.id, checks: [], geometry: {} };
 try {
   await page.goto(`${base}/#/shelf`);
   await page.locator('input[autocomplete="username"]').fill(credentials.username);
@@ -66,15 +82,20 @@ try {
   await page.goto(`${base}/#/book/${encodeURIComponent(book.id)}`);
   await canvas(3).waitFor();
   assert.equal(await page.locator('.progress-scrubber').getAttribute('max'), '3');
-  const ink = await canvas(3).evaluate(element => {
+  const rendered = await canvas(3).evaluate(element => {
     const pixels = element.getContext('2d').getImageData(0, 0, element.width, element.height).data;
     let count = 0;
     for (let index = 0; index < pixels.length; index += 4) {
       if (pixels[index + 3] > 0 && pixels[index] < 150 && pixels[index + 1] < 150 && pixels[index + 2] < 150) count++;
     }
-    return count;
+    const host = document.querySelector('book-content');
+    const flow = host.shadowRoot.querySelector('.book-flow');
+    return { ink: count, width: element.width, height: element.height,
+      hostWidth: host.clientWidth, hostHeight: host.clientHeight,
+      flowWidth: flow.clientWidth, flowHeight: flow.clientHeight };
   });
-  assert.ok(ink > 50, 'PDF.js must draw actual text, not an empty white canvas');
+  assert.ok(rendered.ink > 50, `PDF.js must draw actual text: ${JSON.stringify(rendered)}`);
+  report.geometry.desktop = await checkPageGeometry(3, 'initial desktop');
   await delay(4500);
   assert.equal((await readProgress()).updatedAt, seedTime, 'restoring a page must not echo a new reading action');
   report.checks.push('Legado JSON page 3 restored with real PDF pixels and no echo');
@@ -114,21 +135,72 @@ try {
   await canvas(2).waitFor();
   report.checks.push('reload restored the exact last page');
   await page.setViewportSize({ width: 390, height: 844 });
-  await waitFor(async () => await canvas(2).evaluate(element => element.getBoundingClientRect().width <= 390),
-    'mobile PDF canvas did not refit the viewport');
+  report.geometry.mobile = await checkPageGeometry(2, 'mobile');
   await page.screenshot({ path: `${output}/mobile-page-2.png` });
+  await page.setViewportSize({ width: 1280, height: 900 });
+  report.geometry.expandedDesktop = await checkPageGeometry(2, 'expanded desktop', report.geometry.mobile.width * 1.5);
+  await page.screenshot({ path: `${output}/expanded-desktop-page-2.png` });
+  report.checks.push('desktop/mobile/desktop resizing kept the PDF aspect ratio and refitted the available width');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await checkPageGeometry(2, 'mobile again');
   await page.getByRole('button', { name: '上一页', exact: true }).click();
   await canvas(1).waitFor();
   await waitFor(async () => await readPage() === 1, 'mobile first page did not sync');
   assert.ok(await page.getByRole('button', { name: '上一页', exact: true }).isDisabled());
   report.checks.push('mobile viewport refit preserved page 2; first-page navigation synced page 1');
+  const beforeFitTime = (await readProgress()).updatedAt;
+  await page.getByRole('button', { name: '设置', exact: true }).click();
+  await page.getByRole('button', { name: '适宽', exact: true }).click();
+  await page.getByRole('button', { name: '关闭', exact: true }).click();
+  const longPage = page.locator('.fixed-page.pdf-page[data-fit="width"]');
+  await waitFor(async () => await longPage.evaluate(element => {
+    const sheet = element.querySelector('canvas');
+    return element.scrollHeight > element.clientHeight + 100 &&
+      Math.abs(sheet.width - sheet.getBoundingClientRect().width) < 2;
+  }),
+    'fit-width long PDF must have an internal scroll viewport');
+  // Changing fit and the viewport can finish in separate renders. Scroll only
+  // once the same rendered wrapper and its geometry have settled.
+  await page.evaluate(async () => {
+    let previous, previousSize, stableSince = performance.now();
+    const end = performance.now() + 5000;
+    while (performance.now() < end) {
+      await new Promise(requestAnimationFrame);
+      const current = document.querySelector('book-content').shadowRoot.querySelector('.pdf-page[data-fit="width"]');
+      const size = current && `${current.clientWidth}:${current.clientHeight}:${current.scrollHeight}`;
+      if (current !== previous || size !== previousSize) {
+        previous = current; previousSize = size; stableSince = performance.now();
+      } else if (current && performance.now() - stableSince >= 250) return;
+    }
+    throw new Error('fit-width PDF layout did not settle');
+  });
+  const longPageGeometry = (scroll = false) => longPage.evaluate((element, scroll) => {
+    if (scroll) element.scrollTop = element.scrollHeight;
+    const host = document.querySelector('book-content').getBoundingClientRect();
+    const sheet = element.querySelector('canvas');
+    const bounds = sheet.getBoundingClientRect();
+    return { scrollTop: element.scrollTop, scrollHeight: element.scrollHeight, clientHeight: element.clientHeight,
+      bottomVisible: bounds.bottom <= host.bottom + 1, horizontalFit: bounds.left >= host.left - 1 && bounds.right <= host.right + 1,
+      ratioError: Math.abs(bounds.width / bounds.height / (sheet.width / sheet.height) - 1) };
+  }, scroll);
+  report.geometry.longPage = await longPageGeometry(true);
+  assert.ok(report.geometry.longPage.scrollTop > 100 && report.geometry.longPage.bottomVisible,
+    `long PDF bottom must be reachable: ${JSON.stringify(report.geometry.longPage)}`);
+  assert.ok(report.geometry.longPage.horizontalFit && report.geometry.longPage.ratioError < 0.01);
+  await delay(4500);
+  report.geometry.settledLongPage = await longPageGeometry();
+  assert.ok(report.geometry.settledLongPage.scrollTop > 100 && report.geometry.settledLongPage.bottomVisible,
+    'the scrolled PDF bottom must remain visible after background synchronization');
+  assert.equal((await readProgress()).updatedAt, beforeFitTime, 'fit/scroll changes must not create a new page action');
+  await page.screenshot({ path: `${output}/mobile-fit-width-bottom.png` });
+  report.checks.push('fit-width long PDF scrolled to its bottom without clipping, distortion or progress echo');
   assert.deepEqual(errors, []);
   await writeFile(`${output}/browser-result.json`, JSON.stringify(report, null, 2) + '\n');
   console.log(JSON.stringify(report));
 } catch (error) {
   await page.screenshot({ path: `${output}/failure.png` }).catch(() => undefined);
   await writeFile(`${output}/browser-failure.json`, JSON.stringify({
-    error: String(error), browserErrors: errors, body: (await page.locator('body').innerText()).slice(0, 2000),
+    error: String(error), browserErrors: errors, report, body: (await page.locator('body').innerText()).slice(0, 2000),
   }, null, 2));
   throw error;
 } finally {

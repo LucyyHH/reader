@@ -142,6 +142,33 @@ describe('ReaderView PDF pages', () => {
     ]);
   });
 
+  it('renders into the flow content width after subtracting phone page margins', async () => {
+    const { view, pending } = setup(8);
+    Object.defineProperty(view.elementHost, 'clientWidth', { value: 390, configurable: true });
+    // Before the first page is painted the flow may contain only its padding.
+    // That non-zero outer width is not a usable 0px content box, so measurement
+    // must continue to the host and still subtract the flow margins there.
+    Object.defineProperty(view.elementHost.flow, 'clientWidth', { value: 48, configurable: true });
+    view.elementHost.flow.style.paddingLeft = '24px';
+    view.elementHost.flow.style.paddingRight = '24px';
+
+    const opening = view.open(0);
+    expect(pending[0]!.options.width).toBe(342);
+    await finish(pending[0]!, opening);
+  });
+
+  it('renders into the flow content height after subtracting block padding', async () => {
+    const { view, pending } = setup(8);
+    Object.defineProperty(view.elementHost, 'clientHeight', { value: 700, configurable: true });
+    Object.defineProperty(view.elementHost.flow, 'clientHeight', { value: 48, configurable: true });
+    view.elementHost.flow.style.paddingTop = '24px';
+    view.elementHost.flow.style.paddingBottom = '24px';
+
+    const opening = view.open(0);
+    expect(pending[0]!.options.height).toBe(652);
+    await finish(pending[0]!, opening);
+  });
+
   it('restores Legado JSON and seeks by the PDF-wide page number', async () => {
     const { view, pending, positions } = setup(8);
     const restored = view.openLocator(formatPdfLocator(3, 8));

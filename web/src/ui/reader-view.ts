@@ -228,6 +228,7 @@ export class ReaderView {
     this.settings = { ...DEFAULT_SETTINGS, direction: options.doc.direction };
     this.host = createBookHost();
     this.host.setAttribute('data-layout', options.doc.layout);
+    this.host.toggleAttribute('data-pdf', Boolean(options.doc.pdf));
     this.host.className = 'book-host';
     this.resolver = new ResourceResolver(options.doc.resources);
     this.container.append(this.host);
@@ -1108,11 +1109,42 @@ export class ReaderView {
   }
 
   private pdfViewport(): { width: number; height: number } {
+    const flowBox = this.host.flow.getBoundingClientRect();
     const hostBox = this.host.getBoundingClientRect();
     const containerBox = this.container.getBoundingClientRect();
+    const style = this.host.ownerDocument.defaultView?.getComputedStyle(this.host.flow);
+    const padding = (value: string | undefined): number => {
+      const pixels = Number.parseFloat(value ?? '');
+      return Number.isFinite(pixels) ? Math.max(0, pixels) : 0;
+    };
+    // clientWidth/clientHeight and getBoundingClientRect describe the padding
+    // box. PDF.js needs the content box: its canvas is inserted *inside* the
+    // reading margins, so handing it the outer 390px phone width produces a
+    // 390px sheet in the 342px space left by two 24px margins.
+    const contentExtent = (startPadding: number, endPadding: number, ...outerExtents: number[]): number => {
+      for (const outerExtent of outerExtents) {
+        const available = outerExtent - startPadding - endPadding;
+        // Before the first canvas exists, an auto-sized flow can consist only
+        // of its padding. Its client size is non-zero, but its content box is
+        // zero; keep looking for the host viewport instead of rendering a 1px
+        // placeholder and treating that as a usable measurement.
+        if (Number.isFinite(available) && available > 0) return available;
+      }
+      return 1;
+    };
+    const inlineStart = padding(style?.paddingLeft);
+    const inlineEnd = padding(style?.paddingRight);
+    const blockStart = padding(style?.paddingTop);
+    const blockEnd = padding(style?.paddingBottom);
     return {
-      width: Math.max(1, this.host.clientWidth || hostBox.width || this.container.clientWidth || containerBox.width || window.innerWidth),
-      height: Math.max(1, this.host.clientHeight || hostBox.height || this.container.clientHeight || containerBox.height || window.innerHeight),
+      width: contentExtent(inlineStart, inlineEnd,
+        this.host.flow.clientWidth, flowBox.width,
+        this.host.clientWidth, hostBox.width,
+        this.container.clientWidth, containerBox.width, window.innerWidth),
+      height: contentExtent(blockStart, blockEnd,
+        this.host.flow.clientHeight, flowBox.height,
+        this.host.clientHeight, hostBox.height,
+        this.container.clientHeight, containerBox.height, window.innerHeight),
     };
   }
 
