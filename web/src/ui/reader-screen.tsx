@@ -5,7 +5,7 @@ import { ApiError } from '../api/errors.ts';
 import { dismissNotice, notify } from './notifications.ts';
 import { renditionRef } from './rendition.ts';
 import type { ReaderApi } from '../api/client.ts';
-import type { Book, BookContent, Manifest, Note } from '../api/types.ts';
+import type { Book, BookContent, Manifest, Note, Progress } from '../api/types.ts';
 import { loadBook, isImagePath, extensionOf } from '../formats/index.ts';
 import type { OfflineStore } from '../store/offline.ts';
 import type { SyncEngine, SyncStatus } from '../core/sync.ts';
@@ -38,6 +38,7 @@ import { AnnotationPopover, type AnnotationTarget } from './annotation-popover.t
 import { newId } from '../core/id.ts';
 import { textToChapterHtml } from '../formats/segments.ts';
 import { parseLocator } from './locator.ts';
+import { isPdfDocumentLocator, parsePdfPage } from './pdf-locator.ts';
 
 export interface ReaderScreenOptions {
   /** Where the shared app theme is stored (see the media theme service). */
@@ -195,6 +196,10 @@ export class ReaderScreen {
   private disposed = false;
   private themeOff?: () => void;
   private pendingPosition: Position | null = null;
+  private pendingReadTime: number | null = null;
+  private restoringPdf = false;
+  private latestReadTime = 0;
+  private lastPdfLocator = '';
   private readonly settings: AppSettings;
   private readonly listeners: Array<() => void> = [];
   private readonly viewListeners: Array<() => void> = [];
@@ -333,6 +338,18 @@ export class ReaderScreen {
 
   /** Opens a book: fetch bytes, parse, restore position, start reporting. */
   async open(book: Book): Promise<void> {
+    // Capture the previous book's last action before replacing the active book.
+    void this.flushProgress().catch(() => undefined);
+    this.pendingPosition = null;
+    this.pendingReadTime = null;
+    this.restoringPdf = book.format === 'pdf';
+    this.latestReadTime = 0;
+    this.lastPdfLocator = '';
+    this.viewEpoch += 1;
+    this.view?.dispose();
+    this.view = null;
+    this.doc?.pdf?.dispose();
+    this.doc = null;
     this.closeAlternatives(); this.chapterRefresh?.abort(); this.chapterRefresh = null;
     const token = ++this.loadingToken;
     this.toolsOpen = false; this.annotation = null; this.toolsReturn = ''; this.toolsSelection = null; this.stopPreview();
@@ -385,7 +402,10 @@ export class ReaderScreen {
       if (token !== this.loadingToken) return;
 
       const loaded = await this.loadDoc(book, this.manifest, bytes);
-      if (token !== this.loadingToken) return;
+      if (token !== this.loadingToken) {
+        loaded.doc.pdf?.dispose();
+        return;
+      }
 
       this.doc = loaded.doc;
       this.afterDocLoaded();
@@ -396,6 +416,8 @@ export class ReaderScreen {
     } catch (err) {
       if (token !== this.loadingToken) return;
       this.handleLoadError(err);
+    } finally {
+      if (token === this.loadingToken) this.restoringPdf = false;
     }
   }
 
@@ -529,6 +551,7 @@ export class ReaderScreen {
     this.viewListeners.length = 0;
     this.view?.dispose();
     this.view = null;
+    this.doc?.pdf?.dispose();
     this.doc = null;
     this.manifest = null;
     this.ui.unmount();
@@ -1039,6 +1062,9 @@ export class ReaderScreen {
       onPositionChange: (position) => {
         if (epoch === this.viewEpoch) this.onPosition(position);
       },
+      onRenderError: (error) => {
+        if (epoch === this.viewEpoch) this.handleLoadError(error);
+      },
       // A book's own table-of-contents page is a chapter like any other, and its
       // links are the same destination the 目录 panel offers. Routing them through
       // `goToChapterRef` rather than through the browser is what makes a tap on
@@ -1140,7 +1166,7 @@ export class ReaderScreen {
    * detached node, which sounds exactly like the reader being ignored.
    */
   private async turnPage(direction: 'next' | 'previous'): Promise<void> {
-    if (this.chrome.refreshing) return;
+    if (this.chrome.refreshing || this.restoringPdf) return;
     const view = this.view;
     if (!view) return;
     let moved: boolean;
@@ -1207,6 +1233,7 @@ export class ReaderScreen {
 
   private async restorePosition(book: Book, token: number): Promise<void> {
     let latest = await this.options.offline.getProgress(book.id);
+    const initialLocal = latest;
     try {
       const remote = await this.options.api.getProgress(book.id, { signal: AbortSignal.timeout(5000) });
       // A newer offline edit wins; a stale device must not reopen its old page
@@ -1220,6 +1247,27 @@ export class ReaderScreen {
     const locator = latest?.locator ?? '';
 
     if (token !== this.loadingToken) return;
+    if (this.doc?.format === 'pdf') {
+      this.latestReadTime = latest?.updatedAt ?? 0;
+      // A legacy browser can only say "document opened". It must not erase an
+      // exact page this browser already knows, even with a newer timestamp.
+      const exactLocal = [initialLocal, this.options.offline.progressFor(book.id)]
+        .filter((progress) => progress && parsePdfPage(progress.locator, this.doc!.sections.length) !== null)
+        .sort((a, b) => b!.updatedAt - a!.updatedAt)[0];
+      const target = latest && isPdfDocumentLocator(latest.locator) && exactLocal ? exactLocal : latest;
+      const restored = target?.locator ? await this.view?.openLocator(target.locator) : false;
+      if (token !== this.loadingToken) return;
+      if (!restored) await this.view?.open(0, 0);
+      if (token !== this.loadingToken) return;
+      this.lastPdfLocator = this.view?.position().locator ?? '';
+      if (restored && target && parsePdfPage(target.locator, this.doc.sections.length) !== null && this.view) {
+        await this.rememberPdfProgress({ ...target, updatedAt: this.latestReadTime }, this.view.position());
+        if (token !== this.loadingToken) return;
+      }
+      if (restored) this.flashStatus('已恢复到上次阅读位置', 2400);
+      else if (locator) this.flashStatus('原阅读位置已失效，从开头开始', 3200);
+      return;
+    }
     if (locator && this.view) {
       const match = /^r1:([^:]+):(.+)$/.exec(this.compatibleLocator(locator));
       if (match && this.view.indexOfSection(match[2]!) < 0 && this.content) await this.goToChapterRef(match[2]!);
@@ -1276,7 +1324,14 @@ export class ReaderScreen {
       ...(chapterMoved ? { currentSectionId: sectionId } : {}),
     });
 
+    if (this.doc?.format === 'pdf') {
+      if (this.restoringPdf || position.locator === this.lastPdfLocator) return;
+      this.lastPdfLocator = position.locator;
+    }
     this.pendingPosition = position;
+    // Timestamp the reading action, not a later debounce/background flush.
+    this.pendingReadTime = Math.max(Date.now(), this.latestReadTime + 1);
+    this.latestReadTime = this.pendingReadTime;
     this.recordSpeechAnchor();
 
     // Debounced, and *only* the write: a scroll produces a position per frame, and
@@ -1308,7 +1363,8 @@ export class ReaderScreen {
     const book = this.book;
     if (!position || !book) return this.progressWrite;
     this.pendingPosition = null;
-    const now = Date.now();
+    const readTime = this.pendingReadTime ?? Date.now();
+    this.pendingReadTime = null;
     this.progressWrite = this.options.offline
       .setProgress({
         bookId: book.id,
@@ -1316,11 +1372,14 @@ export class ReaderScreen {
         percentage: position.percentage,
         chapterTitle: position.chapterTitle,
         device: this.options.platform.deviceLabel,
-        updatedAt: now,
+        updatedAt: readTime,
       })
       .then(() => this.options.sync.schedule())
       .catch((error: unknown) => {
-        if (this.book === book && !this.pendingPosition) this.pendingPosition = position;
+        if (this.book === book && !this.pendingPosition && this.latestReadTime === readTime) {
+          this.pendingPosition = position;
+          this.pendingReadTime = readTime;
+        }
         this.setStatus('error', '阅读位置保存失败，请重试');
         throw error;
       });
@@ -1495,7 +1554,7 @@ export class ReaderScreen {
     const fragment = ref.includes('#') ? ref.slice(ref.indexOf('#') + 1) : '';
     const sectionRef = this.localSectionId(ref.split('#')[0]!);
     const view = this.view;
-    if (!view || this.navigating || this.chrome.refreshing || this.chrome.switching) return;
+    if (!view || this.restoringPdf || this.navigating || this.chrome.refreshing || this.chrome.switching) return;
     const book = this.book;
     if (!book) return;
 
@@ -1583,13 +1642,12 @@ export class ReaderScreen {
    * network write by 1.5s, so a drag does not produce a request per frame.
    */
   private async scrubToPage(page: number): Promise<void> {
-    if (this.chrome.refreshing) return;
+    if (this.chrome.refreshing || this.restoringPdf) return;
     const view = this.view;
     if (!view) return;
     await view.seekPageInChapter(page - 1);
     // The drag can end between two scroll events, and a book with no reported
     // position after the seek would leave the bar showing the pre-drag value.
-    this.pendingPosition = view.position();
     this.onPosition(view.position());
   }
 
@@ -1604,7 +1662,7 @@ export class ReaderScreen {
    */
   private async goToChapter(delta: 1 | -1): Promise<void> {
     const view = this.view;
-    if (!view || this.navigating || this.chrome.refreshing || this.chrome.switching) return;
+    if (!view || this.restoringPdf || this.navigating || this.chrome.refreshing || this.chrome.switching) return;
     // The *whole-book* position, not the window-local index: `sectionCount` is
     // the loaded window's length (forty chapters, or one comic volume), so a
     // reader at the last chapter of a window would be told "已经是最后一章" while
@@ -1649,7 +1707,7 @@ export class ReaderScreen {
   private async goToSection(spine: number): Promise<void> {
     const view = this.view;
     const book = this.book;
-    if (!view || !book) return;
+    if (!view || !book || this.restoringPdf) return;
     // The local index of a whole-book position, when the loaded window holds it.
     // Resolved by arithmetic against the window's offset rather than by looking a
     // reference up: a section id is the server's, and a whole-book position is
@@ -1975,10 +2033,54 @@ export class ReaderScreen {
 
   // ---- status ----
 
+  /** Remember a remote exact page without creating a new dirty reading action. */
+  private async rememberPdfProgress(progress: Progress, position: Position): Promise<void> {
+    const current = this.options.offline.progressFor(progress.bookId);
+    if (current?.updatedAt === progress.updatedAt && current.locator === position.locator) return;
+    await this.options.offline.applyPulled({
+      progress: [{ ...progress, locator: position.locator, percentage: position.percentage, chapterTitle: position.chapterTitle }],
+      notes: [],
+      serverTime: this.options.offline.current.serverTime,
+    });
+  }
+
+  /** Accept a newer pulled PDF page without echoing it back as a local action. */
+  private async followPdfProgress(): Promise<void> {
+    const view = this.view;
+    const book = this.book;
+    const doc = this.doc;
+    if (!view || !book || doc?.format !== 'pdf' || this.restoringPdf ||
+      view.isPdfRendering || this.pendingPosition || this.disposed) return;
+    const progress = this.options.offline.progressFor(book.id);
+    if (!progress || progress.updatedAt <= this.latestReadTime) return;
+    const page = parsePdfPage(progress.locator, doc.sections.length);
+    const token = this.loadingToken;
+    this.restoringPdf = true;
+    try {
+      if (page === null || page === view.currentSectionIndex() + 1) {
+        this.latestReadTime = progress.updatedAt;
+        if (isPdfDocumentLocator(progress.locator)) await this.rememberPdfProgress(progress, view.position());
+        return;
+      }
+      const restored = await view.openLocator(progress.locator);
+      if (token !== this.loadingToken || view !== this.view || !restored) return;
+      this.latestReadTime = progress.updatedAt;
+      this.lastPdfLocator = view.position().locator;
+      this.flashStatus(`已同步到第${page}页`, 2400);
+    } catch (error) {
+      if (token === this.loadingToken) this.handleLoadError(error);
+    } finally {
+      if (token === this.loadingToken) this.restoringPdf = false;
+    }
+  }
+
   private bindSyncStatus(): void {
     const update = (): void => {
       const status = this.options.sync.status();
-      if (status.state === 'idle') this.paintNotes();
+      if (status.state === 'idle') {
+        this.paintNotes();
+        void this.followPdfProgress();
+      }
       if (status.state === 'syncing') {
         this.setStatus('syncing', '同步中…');
       } else if (status.state === 'offline') {

@@ -5,6 +5,7 @@ import { createNativePageHost, type NativePageRequest } from '../src/ui/native-p
 import { androidPageHost, serialisePage } from '../src/core/android-platform.ts';
 import type { AndroidBridge } from '../src/android-bridge.ts';
 import type { BookDoc } from '../src/formats/types.ts';
+import { makePdf } from './helpers/pdf.ts';
 
 /**
  * The native page path.
@@ -206,16 +207,24 @@ describe('serialisePage', () => {
 });
 
 describe('androidPageHost', () => {
-  it('gives the browser a PDF blob instead of an empty fixed page', async () => {
+  it('opens a real PDF as page-aware canvas content', async () => {
     const { loadPdf } = await import('../src/formats/pdf.ts');
-    const pdf = await loadPdf(new TextEncoder().encode('%PDF-1.7 fixture'));
+    const pdf = await loadPdf(makePdf(2));
+    const renderPage = vi.fn(async (_page: number, canvas: HTMLCanvasElement) => {
+      canvas.width = 612;
+      canvas.height = 792;
+    });
+    pdf.pdf!.renderPage = renderPage;
     const reader = view(pdf);
     try {
       await reader.open(0);
-      const frame = flowOf(reader).querySelector('iframe');
-      expect(frame).not.toBeNull();
-      expect(frame?.src).toMatch(/^blob:/);
-    } finally { reader.dispose(); }
+      const canvas = flowOf(reader).querySelector<HTMLCanvasElement>('canvas[data-pdf-page="1"]');
+      expect(canvas).not.toBeNull();
+      expect(renderPage).toHaveBeenCalledWith(1, expect.any(HTMLCanvasElement), expect.objectContaining({ fit: 'contain' }));
+    } finally {
+      reader.dispose();
+      pdf.pdf?.dispose();
+    }
   });
   function bridge(overrides: Partial<AndroidBridge> = {}): AndroidBridge {
     return {

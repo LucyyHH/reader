@@ -4,6 +4,7 @@ import { loadTxt } from '../src/formats/txt.ts';
 import { rewriteDocument, rewriteCss } from '../src/formats/epub.ts';
 import { resolveHref } from '../src/formats/zip.ts';
 import { makeCbz, makeEpub, PNG_1X1, utf8 } from './helpers/fixtures.ts';
+import { makePdf } from './helpers/pdf.ts';
 
 const ctx = (bytes: Uint8Array, fileName: string) => ({ bytes, fileName, bookId: 'book-1' });
 
@@ -345,12 +346,25 @@ describe('CBZ loading', () => {
 });
 
 describe('PDF loading', () => {
-  it('reports a single fixed-layout section so navigation stays uniform', async () => {
-    const { doc } = await loadBook(ctx(utf8('%PDF-1.7 fake'), 'doc.pdf'));
-    expect(doc.format).toBe('pdf');
-    expect(doc.layout).toBe('fixed');
-    expect(doc.sections).toHaveLength(1);
-    expect((doc.sections[0] as { document?: { bytes: Uint8Array } }).document?.bytes).toEqual(utf8('%PDF-1.7 fake'));
+  it('parses the actual page count without copying the document into each page', async () => {
+    const { doc } = await loadBook(ctx(makePdf(3), 'doc.pdf'));
+    try {
+      expect(doc.format).toBe('pdf');
+      expect(doc.layout).toBe('fixed');
+      expect(doc.sections.map(({ id, label }) => ({ id, label }))).toEqual([
+        { id: 'pdf:1', label: '第1页' },
+        { id: 'pdf:2', label: '第2页' },
+        { id: 'pdf:3', label: '第3页' },
+      ]);
+      expect(doc.sections.every((section) => section.document === undefined)).toBe(true);
+      expect(doc.pdf).toBeDefined();
+    } finally {
+      doc.pdf?.dispose();
+    }
+  });
+
+  it('rejects an invalid PDF instead of opening a blank reader', async () => {
+    await expect(loadBook(ctx(utf8('%PDF-1.7 fake'), 'doc.pdf'))).rejects.toThrow();
   });
 });
 

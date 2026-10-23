@@ -24,6 +24,8 @@ before(async () => {
   await mkdir(join(root, 'assets'));
   await writeFile(join(root, 'assets', 'index-abc123.js'), 'console.log(1)');
   await writeFile(join(root, 'assets', 'client.js'), 'console.log(2)');
+  await writeFile(join(root, 'assets', 'pdf.worker.mjs'), 'self.onmessage = () => {}');
+  await writeFile(join(root, 'assets', 'pdf.wasm'), Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]));
   await writeFile(join(root, 'sw.js'), 'self.addEventListener("install", () => {})');
   await writeFile(join(root, 'manifest.webmanifest'), '{"name":"reader"}');
   // A file one level above the build, to prove traversal is refused.
@@ -43,6 +45,16 @@ after(async () => {
 });
 
 describe('static client hosting', () => {
+  test('PDF worker and decoder modules keep their executable MIME types', async () => {
+    const worker = await app.inject({ method: 'GET', url: '/assets/pdf.worker.mjs' });
+    assert.equal(worker.statusCode, 200);
+    assert.match(worker.headers['content-type'] as string, /javascript/);
+    const decoder = await app.inject({ method: 'GET', url: '/assets/pdf.wasm' });
+    assert.equal(decoder.statusCode, 200);
+    assert.equal(decoder.headers['content-type'], 'application/wasm');
+    assert.deepEqual(decoder.rawPayload, Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]));
+  });
+
   test('the root serves the client', async () => {
     const res = await app.inject({ method: 'GET', url: '/' });
     assert.equal(res.statusCode, 200);

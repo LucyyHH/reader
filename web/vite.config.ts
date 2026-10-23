@@ -1,6 +1,7 @@
 import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import { pwa } from './tools/pwa/build.ts';
+import { pdfjsAssets } from './tools/pdfjs-assets.ts';
 
 // The build output is consumed twice:
 //   - served directly by the server for the browser/H5 build
@@ -11,12 +12,12 @@ import { pwa } from './tools/pwa/build.ts';
 // from file:// cannot fetch sibling chunks over the network, and every extra
 // request through the file protocol is a chance to meet a platform quirk.
 export default defineConfig({
-  plugins: [react(), pwa()],
+  plugins: [react(), pdfjsAssets(), pwa()],
   base: './',
   build: {
     outDir: 'dist',
     emptyOutDir: true,
-    target: 'es2020',
+    target: 'es2022',
     assetsInlineLimit: 0,
     rollupOptions: {
       output: {

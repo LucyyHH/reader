@@ -12,8 +12,8 @@ import { render } from '../src/shared/ui/render-root.ts';
  *    of them — stop — was pushed off the right edge and the reader could not stop
  *    the voice at all (没法停止).
  */
-import { beforeEach, describe, expect, it } from 'vitest';
-import { createElement as h } from 'react';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { act, createElement as h } from 'react';
 import { ReaderChrome, type ChromeState, type ChromeHandlers, type ReaderThemeState } from '../src/ui/reader-chrome.tsx';
 import { defaultThemePreference, type ThemePreference } from '../src/shared/theme/theme.ts';
 
@@ -125,10 +125,20 @@ describe('ReaderChrome', () => {
     document.body.append(container);
   });
 
+  afterEach(() => {
+    // `render-root` keeps one React root per container. Leaving those roots
+    // mounted lets React's scheduler commit against a jsdom Window that Vitest
+    // has already torn down, where `HTMLIFrameElement` is undefined and React's
+    // active-element `instanceof` check throws. Unmount through the same helper,
+    // inside act, so refs, events and scheduled work are drained before teardown.
+    act(() => render(null, container));
+    container.remove();
+  });
+
   function paint(state: Partial<ChromeState>): HTMLElement {
     const stage = document.createElement('div');
     stage.className = 'stage';
-    render(h(ReaderChrome, { state: chromeState(state), stage, handlers: handlers() }), container);
+    act(() => render(h(ReaderChrome, { state: chromeState(state), stage, handlers: handlers() }), container));
     return container;
   }
 
@@ -207,14 +217,14 @@ describe('ReaderChrome', () => {
 
   it('saves reading-theme and day/night choices as theme preference patches', () => {
     const patches: Array<Partial<ThemePreference>> = [];
-    render(h(ReaderChrome, { state: chromeState({ settingsOpen: true, settingsTab: 'appearance' }), stage: document.createElement('div'), handlers: handlers(themeState({}, true), (patch) => patches.push(patch)) }), container);
+    act(() => render(h(ReaderChrome, { state: chromeState({ settingsOpen: true, settingsTab: 'appearance' }), stage: document.createElement('div'), handlers: handlers(themeState({}, true), (patch) => patches.push(patch)) }), container));
     const tree = container;
-    [...tree.querySelectorAll<HTMLButtonElement>('[aria-label="主题"] .theme-swatch')][1]!.click();
-    [...tree.querySelectorAll<HTMLButtonElement>('[aria-label="明暗"] button')][1]!.click();
+    act(() => [...tree.querySelectorAll<HTMLButtonElement>('[aria-label="主题"] .theme-swatch')][1]!.click());
+    act(() => [...tree.querySelectorAll<HTMLButtonElement>('[aria-label="明暗"] button')][1]!.click());
     // The rail's day/night button: dark now, so it offers day and leaves follow-system.
     const rail = tree.querySelector<HTMLButtonElement>('.reader-rail button')!;
     expect(rail.getAttribute('aria-label')).toBe('日间');
-    rail.click();
+    act(() => rail.click());
     expect(patches).toEqual([{ reading: 'gray' }, { mode: 'light', theme: 'warm' }, { mode: 'light', theme: 'warm' }]);
   });
 
@@ -223,7 +233,7 @@ describe('ReaderChrome', () => {
     const paint2 = (state: Partial<ChromeState>) => {
       const h2 = handlers();
       (h2 as { onSetting: ChromeHandlers['onSetting'] }).onSetting = (patch) => settings.push(patch);
-      render(h(ReaderChrome, { state: chromeState({ settingsOpen: true, settingsTab: 'appearance', ...state }), stage: document.createElement('div'), handlers: h2 }), container);
+      act(() => render(h(ReaderChrome, { state: chromeState({ settingsOpen: true, settingsTab: 'appearance', ...state }), stage: document.createElement('div'), handlers: h2 }), container));
       return container;
     };
     let tree = paint2({});
@@ -233,11 +243,11 @@ describe('ReaderChrome', () => {
     // 暖黄 is drawn in its own paper: #F4ECD8.
     expect(papers[2]!.querySelector<HTMLElement>('.theme-swatch-chip')!.style.background).toContain('rgb(244, 236, 216)');
     expect(tree.textContent).not.toContain('跟随系统深色模式');
-    papers[2]!.click();
+    act(() => papers[2]!.click());
     expect(settings).toEqual([{ paper: 'warm' }]);
     tree = paint2({ paper: 'warm' });
     expect(tree.textContent).toContain('跟随系统深色模式');
-    tree.querySelector<HTMLButtonElement>('.switch')!.click();
+    act(() => tree.querySelector<HTMLButtonElement>('.switch')!.click());
     expect(settings).toEqual([{ paper: 'warm' }, { paperFollowsDark: false }]);
     tree = paint2({ paper: 'night' });
     expect(tree.textContent).not.toContain('跟随系统深色模式');

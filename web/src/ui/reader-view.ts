@@ -11,6 +11,7 @@ import {
 } from './shadow.ts';
 import { escapeHtml, textToChapterHtml } from '../formats/segments.ts';
 import { bookPercentage, formatLocator, parseLocator } from './locator.ts';
+import { formatPdfLocator } from './pdf-locator.ts';
 import { collectSpokenChunks, type SpokenChunk } from '../render/tts-text.ts';
 import { adoptWindow } from '../formats/windowed.ts';
 import { BOOK_RESOURCE_MARKER, chapterRefFromLink } from '../formats/book-resource.ts';
@@ -40,6 +41,8 @@ export interface ReaderViewOptions {
   /** Called on every position change, throttled by the caller via the view. */
   onPositionChange?: (position: Position) => void;
   onChapterChange?: (index: number, section: Section) => void;
+  /** Reports a PDF page that could not be drawn without advancing the position. */
+  onRenderError?: (error: unknown) => void;
   /**
    * A link *inside* a chapter that points at another chapter.
    *
@@ -206,6 +209,14 @@ export class ReaderView {
    * value it would write is the one already there.
    */
   private trimApplied: number | null = null;
+  /** Cancels the renderer's work; the epoch also guards renderers that ignore it. */
+  private pdfRenderController: AbortController | null = null;
+  private pdfRenderEpoch = 0;
+  /** Latest navigation target, which may be ahead of the last painted page. */
+  private pdfRequestedIndex = 0;
+  private pdfNavigationEpoch = 0;
+  private pdfRerenderQueued = false;
+  private disposed = false;
 
   constructor(options: ReaderViewOptions) {
     this.options = options;
@@ -329,6 +340,11 @@ export class ReaderView {
     return this.sectionIndex;
   }
 
+  /** True only while the current PDF page request is still eligible to commit. */
+  get isPdfRendering(): boolean {
+    return this.pdfRenderController !== null && !this.pdfRenderController.signal.aborted;
+  }
+
   /**
    * The loaded window's own labels, as contents entries.
    *
@@ -422,6 +438,13 @@ export class ReaderView {
     // Toggling pagination changes the column count, so the stored offset has to
     // be re-applied after the browser has laid out the new column box.
     requestAnimationFrame(() => this.restoreOffset());
+
+    // A PDF is a bitmap whose dimensions are chosen at render time. Changing
+    // fit therefore redraws the current page, but it is not a navigation and
+    // must not produce another progress write.
+    if (next && previous.fit !== this.settings.fit && this.doc.pdf) {
+      this.requestPdfRerender();
+    }
 
     // A page turn is the only place an animation is wanted, and only the two
     // settings that change where a page *is* can start one.
@@ -521,20 +544,47 @@ export class ReaderView {
     // than in the loader, is what keeps "opening a book" and "showing a chapter"
     // from both needing to know about windows.
     if (this.staged) await this.staged.loadSection(index);
-    this.sectionIndex = index;
-    this.sectionOffset = Math.min(1, Math.max(0, offset));
-    this.releaseObjectUrl();
-
+    const nextOffset = Math.min(1, Math.max(0, offset));
+    if (!this.doc.pdf) this.releaseObjectUrl();
+    const pdfNavigation = this.doc.pdf ? ++this.pdfNavigationEpoch : 0;
+    if (this.doc.pdf) this.pdfRequestedIndex = index;
     if (this.doc.layout === 'fixed') {
-      await this.renderFixed(section);
+      let rendered: boolean;
+      try {
+        rendered = await this.renderFixed(section, index);
+      } catch (error) {
+        // Only the latest request owns the speculative navigation cursor. An
+        // older render may fail after a newer page was requested, and must not
+        // pull that newer target back to the last painted page.
+        if (this.doc.pdf && pdfNavigation === this.pdfNavigationEpoch) {
+          this.pdfRequestedIndex = this.sectionIndex;
+        }
+        throw error;
+      }
+      // A newer PDF request superseded this one. Its late completion is not a
+      // page turn, so none of the chapter/position side effects below may run.
+      if (!rendered) {
+        if (this.doc.pdf && pdfNavigation === this.pdfNavigationEpoch && !this.disposed) {
+          this.pdfRequestedIndex = this.sectionIndex;
+        }
+        return;
+      }
     } else {
+      this.cancelPdfRender();
       await this.renderReflowable(section);
     }
+    this.sectionIndex = index;
+    if (this.doc.pdf && pdfNavigation === this.pdfNavigationEpoch) this.pdfRequestedIndex = index;
+    this.sectionOffset = nextOffset;
     this.options.onChapterChange?.(index, section);
     this.refreshSpokenChunks();
     this.restoreOffset();
     this.emitPosition();
     this.attachResizeObserver();
+    if (this.doc.pdf && this.pdfRerenderQueued) {
+      this.pdfRerenderQueued = false;
+      void this.rerenderPdfPage();
+    }
   }
 
   /** Resumes at a locator produced by `position()`, tolerating an unknown one. */
@@ -551,12 +601,13 @@ export class ReaderView {
     const section = this.doc.sections[this.sectionIndex];
     const within = this.measureWithin();
     const pages = this.chapterPaging();
+    const pdfPage = this.doc.pdf ? this.sectionIndex + 1 : null;
     return {
       sectionIndex: this.sectionIndex,
       sectionId: section?.id ?? '',
       within,
-      percentage: bookPercentage(this.doc, this.sectionIndex, within),
-      locator: formatLocator(section?.id ?? '', within),
+      percentage: pdfPage === null ? bookPercentage(this.doc, this.sectionIndex, within) : pdfPage / Math.max(1, this.doc.sections.length),
+      locator: pdfPage === null ? formatLocator(section?.id ?? '', within) : formatPdfLocator(pdfPage, this.doc.sections.length),
       chapterTitle: section?.label ?? '',
       pageInChapter: pages.current,
       chapterPages: pages.total,
@@ -641,6 +692,7 @@ export class ReaderView {
    * counts are clamped to at least one rather than reported as zero.
    */
   private chapterPaging(): { current: number; total: number } {
+    if (this.doc.pdf) return { current: this.sectionIndex + 1, total: this.doc.sections.length };
     if (this.doc.layout === 'fixed') return { current: 1, total: 1 };
     // The *scroll container*, not the content column inside it — and the two are
     // different elements. In scroll mode the host scrolls and the column is
@@ -735,6 +787,11 @@ export class ReaderView {
    * have to invent a destination.
    */
   async seekPageInChapter(page: number): Promise<void> {
+    if (this.doc.pdf) {
+      const target = Math.min(this.doc.sections.length - 1, Math.max(0, Math.round(page)));
+      await this.open(target, 0);
+      return;
+    }
     if (this.doc.layout === 'fixed') return;
     if (this.settings.mode === 'paged') {
       const columns = this.columnCount();
@@ -750,6 +807,11 @@ export class ReaderView {
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.pdfNavigationEpoch += 1;
+    this.pdfRequestedIndex = this.sectionIndex;
+    this.pdfRerenderQueued = false;
+    this.cancelPdfRender();
     this.detachSelection?.(); this.detachSelection = null;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
@@ -932,7 +994,13 @@ export class ReaderView {
     });
   }
 
-  private async renderFixed(section: Section): Promise<void> {
+  private async renderFixed(section: Section, index: number): Promise<boolean> {
+    // The browser PDF renderer is page-aware, whereas the native/document paths
+    // below receive a whole file. Prefer it whenever the parsed PDF is present so
+    // every section maps to one real page and one synchronisable locator.
+    if (this.doc.pdf) return this.renderPdfPage(section, index);
+
+    this.cancelPdfRender();
     // A native host is offered the page first. It declines for PDF (the platform
     // viewer is a separate screen, not an embeddable view) and for anything it
     // cannot decode, and then the DOM path below runs unchanged.
@@ -955,7 +1023,7 @@ export class ReaderView {
         // flow has to be emptied or the previous page stays behind it.
         this.host.setContent('', []);
         this.host.flow.replaceChildren();
-        return;
+        return true;
       }
     }
 
@@ -994,6 +1062,83 @@ export class ReaderView {
 
     this.host.setContent('', []);
     this.host.flow.replaceChildren(wrapper);
+    return true;
+  }
+
+  /** Draws off-DOM and commits only the newest successful page. */
+  private async renderPdfPage(section: Section, index: number): Promise<boolean> {
+    const pdf = this.doc.pdf;
+    if (!pdf || this.disposed) return false;
+    this.cancelPdfRender();
+    const controller = new AbortController();
+    this.pdfRenderController = controller;
+    const epoch = ++this.pdfRenderEpoch;
+    const canvas = document.createElement('canvas');
+    const { width, height } = this.pdfViewport();
+    try {
+      await pdf.renderPage(index + 1, canvas, {
+        width,
+        height,
+        fit: this.settings.fit,
+        signal: controller.signal,
+      });
+    } catch (error) {
+      if (controller.signal.aborted || epoch !== this.pdfRenderEpoch || this.disposed) return false;
+      this.pdfRenderController = null;
+      this.options.onRenderError?.(error);
+      if (this.pdfRerenderQueued) {
+        this.pdfRerenderQueued = false;
+        queueMicrotask(() => void this.rerenderPdfPage());
+      }
+      throw error;
+    }
+    if (controller.signal.aborted || epoch !== this.pdfRenderEpoch || this.disposed) return false;
+
+    canvas.dataset['pdfPage'] = String(index + 1);
+    canvas.setAttribute('aria-label', section.label);
+    const wrapper = document.createElement('div');
+    wrapper.className = 'fixed-page pdf-page';
+    wrapper.setAttribute('data-fit', this.settings.fit);
+    wrapper.append(canvas);
+    this.options.pageHost?.hide();
+    this.host.setContent('', []);
+    this.host.flow.replaceChildren(wrapper);
+    this.pdfRenderController = null;
+    return true;
+  }
+
+  private pdfViewport(): { width: number; height: number } {
+    const hostBox = this.host.getBoundingClientRect();
+    const containerBox = this.container.getBoundingClientRect();
+    return {
+      width: Math.max(1, this.host.clientWidth || hostBox.width || this.container.clientWidth || containerBox.width || window.innerWidth),
+      height: Math.max(1, this.host.clientHeight || hostBox.height || this.container.clientHeight || containerBox.height || window.innerHeight),
+    };
+  }
+
+  private cancelPdfRender(): void {
+    this.pdfRenderController?.abort();
+    this.pdfRenderController = null;
+    this.pdfRenderEpoch += 1;
+  }
+
+  private async rerenderPdfPage(): Promise<void> {
+    const section = this.doc.sections[this.sectionIndex];
+    if (!section || !this.doc.pdf || this.disposed) return;
+    try {
+      await this.renderPdfPage(section, this.sectionIndex);
+    } catch {
+      // renderPdfPage already reported the error. The previous canvas remains.
+    }
+  }
+
+  private requestPdfRerender(): void {
+    if (!this.doc.pdf || this.disposed) return;
+    if (this.isPdfRendering) {
+      this.pdfRerenderQueued = true;
+      return;
+    }
+    void this.rerenderPdfPage();
   }
 
   // ---- position measurement ----
@@ -1045,7 +1190,7 @@ export class ReaderView {
     const position = this.position();
     // Scroll events fire per frame; only report when the position meaningfully
     // moved, so a lazy reader does not generate a sync write every frame.
-    const key = `${position.sectionId}:${position.within.toFixed(3)}`;
+    const key = position.locator;
     if (key === this.lastEmitted) return;
     this.lastEmitted = key;
     this.options.onPositionChange?.(position);
@@ -1062,6 +1207,10 @@ export class ReaderView {
     this.resizeObserver?.disconnect();
     if (typeof ResizeObserver === 'undefined') return;
     this.resizeObserver = new ResizeObserver(() => {
+      if (this.doc.pdf) {
+        this.requestPdfRerender();
+        return;
+      }
       // A rotation changes the viewport, and the page's line grid with it: the trim is
       // recomputed before the offset is restored for the same reason as everywhere else.
       this.restoreOffset();
@@ -1071,7 +1220,7 @@ export class ReaderView {
   }
 
   private async stepFixed(delta: number): Promise<boolean> {
-    const next = this.sectionIndex + delta;
+    const next = (this.doc.pdf ? this.pdfRequestedIndex : this.sectionIndex) + delta;
     if (next < 0 || next >= this.doc.sections.length) return false;
     await this.open(next, 0);
     return true;

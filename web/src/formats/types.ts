@@ -113,6 +113,19 @@ export type Layout = 'reflowable' | 'fixed';
  */
 export type RenderMode = 'reflowable' | 'image' | 'document';
 
+export interface PdfRenderOptions {
+  width: number;
+  height: number;
+  fit: 'contain' | 'width';
+  signal: AbortSignal;
+}
+
+/** A parsed PDF whose implementation stays private to the format layer. */
+export interface PdfDocument {
+  renderPage(page: number, canvas: HTMLCanvasElement, options: PdfRenderOptions): Promise<void>;
+  dispose(): void;
+}
+
 export interface BookDoc {
   format: BookFormat;
   /** Reflowable pages can be re-paginated; fixed ones are one screen per section. */
@@ -132,6 +145,8 @@ export interface BookDoc {
   /** CSS the format itself carries (EPUB stylesheets), in injection order. */
   styles: string[];
   resources: Map<string, Resource>;
+  /** Parsed PDF shared by every page section; present only for PDF books. */
+  pdf?: PdfDocument;
   /** True when the reading order came from the book rather than the file order. */
   orderedByBook: boolean;
 }

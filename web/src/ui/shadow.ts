@@ -448,6 +448,23 @@ const FLOW_STYLESHEET = `
 .fixed-page img {
   display: block;
 }
+.fixed-page.pdf-page {
+  overflow: auto;
+  align-items: start;
+  justify-items: center;
+}
+.fixed-page.pdf-page canvas {
+  display: block;
+  max-inline-size: none;
+  max-block-size: none;
+}
+.fixed-page.pdf-page[data-fit='contain'] canvas {
+  align-self: center;
+}
+.fixed-page.pdf-page[data-fit='width'] canvas {
+  width: 100%;
+  height: auto;
+}
 .fixed-page .pdf-frame {
   border: 0;
   width: 100%;
