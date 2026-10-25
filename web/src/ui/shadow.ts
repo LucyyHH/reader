@@ -448,37 +448,6 @@ const FLOW_STYLESHEET = `
 .fixed-page img {
   display: block;
 }
-:host([data-pdf]) .book-flow {
-  /* Gives the PDF page a stable padding box before its first canvas exists and
-     after a viewport grows, so ReaderView measures the same content box the
-     canvas will occupy. max-inline-size still caps this on wide screens. */
-  width: 100%;
-  height: 100%;
-  /* A grid item's automatic minimum follows its tall canvas. Allow the flow to
-     stay at the host height so fit-width pages scroll inside .pdf-page. */
-  min-block-size: 0;
-}
-.fixed-page.pdf-page {
-  min-inline-size: 0;
-  min-block-size: 0;
-  overflow-x: hidden;
-  overflow-y: auto;
-  align-items: start;
-  justify-items: center;
-}
-.fixed-page.pdf-page canvas {
-  display: block;
-  max-inline-size: 100%;
-}
-.fixed-page.pdf-page[data-fit='contain'] canvas {
-  align-self: center;
-  max-block-size: 100%;
-}
-.fixed-page.pdf-page[data-fit='width'] canvas {
-  inline-size: 100%;
-  block-size: auto;
-  max-block-size: none;
-}
 .fixed-page .pdf-frame {
   border: 0;
   width: 100%;

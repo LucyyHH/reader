@@ -1,5 +1,4 @@
 import type { BookDoc } from '../formats/types.ts';
-import { isPdfDocumentLocator, parsePdfPage } from './pdf-locator.ts';
 
 /**
  * Locators, and why they look like this.
@@ -42,16 +41,6 @@ export const LOCATOR_PREFIX = 'r1';
 
 export function parseLocator(value: string, doc: BookDoc): Locator | null {
   if (!value) return null;
-
-  if (doc.format === 'pdf') {
-    const page = parsePdfPage(value, doc.sections.length) ?? (isPdfDocumentLocator(value) && doc.sections.length > 0 ? 1 : null);
-    if (page !== null) {
-      const sectionId = `pdf:${page}`;
-      if (!doc.sections.some(section => section.id === sectionId)) return null;
-      return { sectionId, offset: 0, percentage: page / doc.sections.length };
-    }
-    return null;
-  }
 
   if (value.startsWith(`${LOCATOR_PREFIX}:`)) {
     const rest = value.slice(LOCATOR_PREFIX.length + 1);
